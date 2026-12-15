@@ -5,11 +5,16 @@ from flask import Flask
 RAW_TOKEN = (os.environ.get("BOT_TOKEN") or "").strip()
 m = re.search(r"(\d+:[A-Za-z0-9_-]{20,})", RAW_TOKEN)
 BOT_TOKEN = m.group(1) if m else RAW_TOKEN
-TG_URL = "https://api." + "telegram.org/bot" + BOT_TOKEN
+TG_URL = "https://api.telegram.org/bot" + BOT_TOKEN
 CHANNEL_ID = "@gametraverse"
-STATE_FILE = "bot_users.json"
+# На Render укажите путь на постоянном диске, например /data/bot_users.json
+STATE_FILE = os.environ.get("STATE_FILE", "bot_users.json")
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"}
+CAPTION_LIMIT = 1020
 app = Flask(__name__)
+
+STATE_LOCK = threading.RLock()
+TR_CACHE = {}
 
 UI = {
     "uz": {
@@ -41,58 +46,79 @@ UI = {
     }
 }
 
-LANG_KB = json.dumps({"inline_keyboard": [[{"text": "🇺🇿 O'zbekcha", "callback_data": "setlang:uz"}, {"text": "🇷🇺 Русский", "callback_data": "setlang:ru"}, {"text": "🇬🇧 English", "callback_data": "setlang:en"}]]})
+LANG_KB = json.dumps({"inline_keyboard": [[
+    {"text": "🇺🇿 O'zbekcha", "callback_data": "setlang:uz"},
+    {"text": "🇷🇺 Русский", "callback_data": "setlang:ru"},
+    {"text": "🇬🇧 English", "callback_data": "setlang:en"}]]})
+
 
 def main_kb(lang):
     u = UI[lang]
-    return json.dumps({"keyboard": [[{"text": u["s_sale"]}, {"text": u["s_free"]}], [{"text": u["e_sale"]}, {"text": u["e_free"]}], [{"text": u["lang"]}, {"text": u["rates"]}]], "resize_keyboard": True})
+    return json.dumps({"keyboard": [[{"text": u["s_sale"]}, {"text": u["s_free"]}],
+                                    [{"text": u["e_sale"]}, {"text": u["e_free"]}],
+                                    [{"text": u["lang"]}, {"text": u["rates"]}]], "resize_keyboard": True})
 
+
+# ---------- Состояние (потокобезопасное, атомарная запись) ----------
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"users": {}, "sent": []}
+    with STATE_LOCK:
+        if os.path.exists(STATE_FILE):
+            try:
+                with open(STATE_FILE, "r", encoding="utf-8") as f:
+                    st = json.load(f)
+                    st.setdefault("users", {})
+                    st.setdefault("sent", [])
+                    return st
+            except Exception:
+                pass
+        return {"users": {}, "sent": []}
+
 
 def save_state(st):
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=2)
+    with STATE_LOCK:
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_FILE)
 
 
+def update_state(fn):
+    """Прочитать -> изменить -> записать под одной блокировкой."""
+    with STATE_LOCK:
+        st = load_state()
+        fn(st)
+        save_state(st)
+        return st
 
-TR_CACHE = {}
-MS_TOKEN = {"t": "", "exp": 0}
 
+# ---------- Курсы и перевод ----------
 def get_rates():
     try:
-        u = "".join(["https://", "open.", "er-api.com", "/v6/latest/USD"])
-        r = requests.get(u, timeout=10).json()["rates"]
+        r = requests.get("https://open.er-api.com/v6/latest/USD", timeout=10).json()["rates"]
         uzs = float(r["UZS"])
         return uzs, uzs / float(r["RUB"])
     except Exception:
         return 12800.0, 135.0
 
-def get_ms_token():
-    if time.time() < MS_TOKEN["exp"] and MS_TOKEN["t"]:
-        return MS_TOKEN["t"]
-    try:
-        u = "".join(["https://", "edge.", "microsoft.com", "/translate/auth"])
-        t = requests.get(u, headers=HEADERS, timeout=8).text.strip()
-        if len(t) > 20:
-            MS_TOKEN["t"] = t
-            MS_TOKEN["exp"] = time.time() + 480
-            return t
-    except Exception as e:
-        print("MS token err:", e, flush=True)
-    return ""
 
-def tr(text, lang):
-    clean = re.sub(r"<[^>]+>", "", text or "").strip()
+def cut(text, n):
+    """Обрезка по границе слова, без обрыва посреди слова."""
+    text = (text or "").strip()
+    if len(text) <= n:
+        return text
+    t = text[:n]
+    sp = t.rfind(" ")
+    if sp > n * 0.6:
+        t = t[:sp]
+    return t.rstrip(" ,.;:-") + "…"
+
+
+def tr(text, lang, limit=300):
+    clean = re.sub(r"<[^>]+>", "", text or "")
+    clean = re.sub(r"\s+", " ", clean).strip()
     if not clean:
         return ""
-    clean = clean[:180]
+    clean = cut(clean, limit)
     if lang == "en":
         return clean
     key = (clean, lang)
@@ -100,10 +126,10 @@ def tr(text, lang):
         return TR_CACHE[key]
     try:
         q = urllib.parse.quote(clean)
-        u = "".join(["https://", "api.", "mymemory.translated.net", f"/get?q={q}&langpair=en|{lang}&de=freegamepulse.uz@gmail.com"])
+        u = f"https://api.mymemory.translated.net/get?q={q}&langpair=en|{lang}&de=freegamepulse.uz@gmail.com"
         r = requests.get(u, timeout=8).json()
         res = html.unescape(r.get("responseData", {}).get("translatedText") or "")
-        if res and "MYMEMORY" not in res and res.lower() != clean.lower():
+        if res and "MYMEMORY" not in res.upper() and res.lower() != clean.lower():
             TR_CACHE[key] = res
             return res
     except Exception as e:
@@ -111,10 +137,10 @@ def tr(text, lang):
     return clean
 
 
-
+# ---------- Steam ----------
 def get_steam_details(appid):
     try:
-        u = "".join(["https://", "store.", "steampowered.com", f"/api/appdetails?appids={appid}&l=english"])
+        u = f"https://store.steampowered.com/api/appdetails?appids={appid}&l=english"
         d = requests.get(u, headers=HEADERS, timeout=8).json()
         info = (d.get(str(appid), {}).get("data") or {})
         desc = info.get("short_description", "")
@@ -124,10 +150,11 @@ def get_steam_details(appid):
     except Exception:
         return "", "", ""
 
+
 def get_steam_games(free_only):
     res = []
     try:
-        u = "".join(["https://", "store.", "steampowered.com", "/api/featuredcategories/?cc=us&l=english"])
+        u = "https://store.steampowered.com/api/featuredcategories/?cc=us&l=english"
         r = requests.get(u, headers=HEADERS, timeout=15)
         items = (r.json().get("specials") or {}).get("items") or []
         seen = set()
@@ -151,15 +178,11 @@ def get_steam_games(free_only):
             res.append({
                 "id": f"st_{appid}",
                 "title": it.get("name", "Steam Game"),
-                "desc": desc,
-                "genres": genres,
-                "img": img,
-                "orig": orig_c / 100.0,
-                "sale": final_c / 100.0,
+                "desc": desc, "genres": genres, "img": img,
+                "orig": orig_c / 100.0, "sale": final_c / 100.0,
                 "disc": disc if disc > 0 else 100,
-                "free": isf,
-                "end": end_s,
-                "link": "".join(["https://", "store.", "steampowered.com", f"/app/{appid}/"])
+                "free": isf, "end": end_s,
+                "link": f"https://store.steampowered.com/app/{appid}/"
             })
             if len(res) >= 5:
                 break
@@ -168,10 +191,11 @@ def get_steam_games(free_only):
     return res
 
 
+# ---------- Epic ----------
 def get_epic_games(free_only):
     res = []
     try:
-        u = "".join(["https://", "store-site-backend-static-ipv4.ak.", "epicgames.com", "/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"])
+        u = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"
         r = requests.get(u, headers=HEADERS, timeout=15)
         elements = r.json()["data"]["Catalog"]["searchStore"]["elements"]
         now = datetime.now(timezone.utc)
@@ -204,7 +228,8 @@ def get_epic_games(free_only):
                     break
             tags = [t.get("name", "") for t in (el.get("tags") or []) if t.get("groupName") == "genre"][:3]
             if not tags:
-                tags = [c.get("path", "").split("/")[-1].title() for c in (el.get("categories") or []) if c.get("path") and c.get("path") != "games"][:2]
+                tags = [c.get("path", "").split("/")[-1].title() for c in (el.get("categories") or [])
+                        if c.get("path") and c.get("path") != "games"][:2]
             genres = ", ".join([t for t in tags if t])
             slug = el.get("productSlug") or el.get("urlSlug") or ""
             for m_item in (el.get("catalogNs") or {}).get("mappings") or []:
@@ -212,19 +237,13 @@ def get_epic_games(free_only):
                     slug = m_item["pageSlug"]
                     break
             slug = slug.split("/")[-1]
-            link = "".join(["https://", "store.", "epicgames.com", f"/en-US/p/{slug}"]) if slug else "".join(["https://", "store.", "epicgames.com", "/en-US/free-games"])
+            link = f"https://store.epicgames.com/en-US/p/{slug}" if slug else "https://store.epicgames.com/en-US/free-games"
             res.append({
                 "id": f"ep_{el['id']}",
                 "title": el.get("title", "Epic Game"),
-                "desc": el.get("description", ""),
-                "genres": genres,
-                "img": img,
-                "orig": orig_c / 100.0,
-                "sale": final_c / 100.0,
-                "disc": disc,
-                "free": isf,
-                "end": end_s,
-                "link": link
+                "desc": el.get("description", ""), "genres": genres, "img": img,
+                "orig": orig_c / 100.0, "sale": final_c / 100.0,
+                "disc": disc, "free": isf, "end": end_s, "link": link
             })
             if len(res) >= 5:
                 break
@@ -232,7 +251,10 @@ def get_epic_games(free_only):
         print("Epic err:", e, flush=True)
     return res
 
+
+# ---------- Подпись (собирается один раз на игру, одна и та же для всех языков) ----------
 def build_caption(g, uzs_r, rub_r):
+    """Подпись содержит все 3 языка сразу, поэтому одинакова для всех пользователей."""
     if g["free"]:
         pt = "🎁 <s>${:.2f}</s> ➡️ <b>0$ / 0 so'm / 0 ₽ (TEKIN)</b>".format(g["orig"])
     else:
@@ -241,44 +263,79 @@ def build_caption(g, uzs_r, rub_r):
         pt = f"🔥 <b>-{g['disc']}%</b> | <s>${g['orig']:.2f}</s> ➡️ <b>${g['sale']:.2f}</b> ({uzs} so'm | {rub} ₽)"
     genre_txt = f"\n🏷 <b>Janr / Жанр / Genre:</b> {html.escape(g['genres'])}" if g.get("genres") else ""
     end_txt = f"\n⏳ <b>Muddat / До / Ends:</b> {g['end']}" if g.get("end") else ""
-    d_en = html.escape(tr(g["desc"], "en"))
-    d_uz = html.escape(tr(g["desc"], "uz"))
-    d_ru = html.escape(tr(g["desc"], "ru"))
-    desc_block = f"\n\n🇺🇿 {d_uz}\n🇷🇺 {d_ru}\n🇬🇧 {d_en}" if d_en else ""
-    return f"🎮 <b>{html.escape(g['title'])}</b>\n{pt}{genre_txt}{end_txt}{desc_block}"[:1020]
+    head = f"🎮 <b>{html.escape(g['title'])}</b>\n{pt}{genre_txt}{end_txt}"
+
+    if not g.get("desc"):
+        return head[:CAPTION_LIMIT]
+
+    # Обрезаем СЫРОЙ текст до html.escape, уменьшаем лимит, пока не влезем в 1024
+    for limit in (300, 240, 180, 130, 90, 50):
+        d_en = tr(g["desc"], "en", limit)
+        d_uz = tr(g["desc"], "uz", limit)
+        d_ru = tr(g["desc"], "ru", limit)
+        block = f"\n\n🇺🇿 {html.escape(d_uz)}\n🇷🇺 {html.escape(d_ru)}\n🇬🇧 {html.escape(d_en)}"
+        cap = head + block
+        if len(cap) <= CAPTION_LIMIT:
+            return cap
+    return head[:CAPTION_LIMIT]
+
+
+# ---------- Отправка ----------
+def tg_post(method, data):
+    try:
+        return requests.post(f"{TG_URL}/{method}", data=data, timeout=15).json()
+    except Exception as e:
+        print(f"{method} err:", e, flush=True)
+        return {"ok": False}
+
+
+def forget_user_if_blocked(cid, resp):
+    if resp.get("ok"):
+        return
+    if resp.get("error_code") == 403 and str(cid) != CHANNEL_ID:
+        def rm(st):
+            st["users"].pop(str(cid), None)
+        update_state(rm)
+
 
 def send(cid, txt, kb=None):
     d = {"chat_id": cid, "text": txt, "parse_mode": "HTML", "disable_web_page_preview": True}
     if kb:
         d["reply_markup"] = kb
-    try:
-        requests.post(f"{TG_URL}/sendMessage", data=d, timeout=15)
-    except Exception as e:
-        print("Send err:", e, flush=True)
+    resp = tg_post("sendMessage", d)
+    forget_user_if_blocked(cid, resp)
+    return resp
 
-def send_game_card(cid, g, lang):
-    uzs_r, rub_r = get_rates()
-    cap = build_caption(g, uzs_r, rub_r)
+
+def send_game_card(cid, g, lang, cap=None):
+    if cap is None:
+        uzs_r, rub_r = get_rates()
+        cap = build_caption(g, uzs_r, rub_r)
     ikb = json.dumps({"inline_keyboard": [[{"text": UI[lang]["btn"], "url": g["link"]}]]})
     if g.get("img"):
-        try:
-            r = requests.post(f"{TG_URL}/sendPhoto", data={"chat_id": cid, "photo": g["img"], "caption": cap, "parse_mode": "HTML", "reply_markup": ikb}, timeout=15).json()
-            if r.get("ok"):
-                return
-        except Exception:
-            pass
+        resp = tg_post("sendPhoto", {"chat_id": cid, "photo": g["img"], "caption": cap,
+                                      "parse_mode": "HTML", "reply_markup": ikb})
+        if resp.get("ok"):
+            return
+        forget_user_if_blocked(cid, resp)
+        if resp.get("error_code") == 403:
+            return
     send(cid, cap, ikb)
+
 
 def send_games_list(cid, games, lang):
     if not games:
         send(cid, UI[lang]["empty"], main_kb(lang))
         return
+    uzs_r, rub_r = get_rates()  # один раз на список
     for g in games:
-        send_game_card(cid, g, lang)
+        send_game_card(cid, g, lang, build_caption(g, uzs_r, rub_r))
         time.sleep(0.3)
 
-def on_msg(cid, txt, st):
-    l = st["users"].get(cid, "uz")
+
+# ---------- Обработка сообщений ----------
+def on_msg(cid, txt):
+    l = load_state()["users"].get(cid, "uz")
     if txt in ("/start", "/lang", UI["uz"]["lang"], UI["ru"]["lang"], UI["en"]["lang"]):
         send(cid, "🌍 <b>Tilni tanlang / Выберите язык / Choose language:</b>", LANG_KB)
     elif txt in (UI["uz"]["s_sale"], UI["ru"]["s_sale"], UI["en"]["s_sale"]):
@@ -299,24 +356,33 @@ def on_msg(cid, txt, st):
     else:
         send(cid, UI[l]["menu"], main_kb(l))
 
+
+def safe_on_msg(cid, txt):
+    try:
+        on_msg(cid, txt)
+    except Exception as e:
+        print("on_msg err:", e, flush=True)
+
+
 def auto_channel_loop():
     while True:
         try:
-            st = load_state()
             free_games = get_epic_games(True) + get_steam_games(True)
-            changed = False
-            for g in free_games:
-                if g["id"] not in st["sent"]:
-                    send_game_card(CHANNEL_ID, g, "uz")
-                    for uid, ul in st["users"].items():
-                        send_game_card(uid, g, ul)
-                    st["sent"].append(g["id"])
-                    changed = True
-            if changed:
-                save_state(st)
+            st = load_state()
+            new_games = [g for g in free_games if g["id"] not in st["sent"]]
+            if new_games:
+                uzs_r, rub_r = get_rates()
+                for g in new_games:
+                    cap = build_caption(g, uzs_r, rub_r)  # один раз на игру
+                    send_game_card(CHANNEL_ID, g, "uz", cap)
+                    for uid, ul in list(load_state()["users"].items()):
+                        send_game_card(uid, g, ul, cap)
+                        time.sleep(0.05)  # лимит Telegram ~30 сообщений/сек
+                    update_state(lambda s, gid=g["id"]: (s["sent"].append(gid), s.__setitem__("sent", s["sent"][-500:])))
         except Exception as e:
             print("Auto loop err:", e, flush=True)
         time.sleep(1800)
+
 
 def poll_loop():
     offset = 0
@@ -325,30 +391,30 @@ def poll_loop():
             r = requests.get(f"{TG_URL}/getUpdates", params={"offset": offset, "timeout": 25}, timeout=35).json()
             for upd in r.get("result", []):
                 offset = upd["update_id"] + 1
-                st = load_state()
                 if "message" in upd and "text" in upd["message"]:
                     cid = str(upd["message"]["chat"]["id"])
-                    if cid not in st["users"]:
-                        st["users"][cid] = "uz"
-                        save_state(st)
-                    on_msg(cid, upd["message"]["text"], st)
+                    update_state(lambda s: s["users"].setdefault(cid, "uz"))
+                    # отдельный поток: долгая загрузка игр не блокирует опрос
+                    threading.Thread(target=safe_on_msg, args=(cid, upd["message"]["text"]), daemon=True).start()
                 elif "callback_query" in upd:
                     cb = upd["callback_query"]
                     cid = str(cb["message"]["chat"]["id"])
                     data = cb.get("data", "")
                     if data.startswith("setlang:"):
                         lang = data.split(":")[1]
-                        st["users"][cid] = lang
-                        save_state(st)
-                        requests.post(f"{TG_URL}/answerCallbackQuery", data={"callback_query_id": cb["id"]})
-                        send(cid, UI[lang]["menu"], main_kb(lang))
+                        if lang in UI:
+                            update_state(lambda s: s["users"].__setitem__(cid, lang))
+                            tg_post("answerCallbackQuery", {"callback_query_id": cb["id"]})
+                            send(cid, UI[lang]["menu"], main_kb(lang))
         except Exception as e:
             print("Poll err:", e, flush=True)
             time.sleep(5)
 
+
 @app.route("/")
 def health():
     return "FreeGame Pulse is alive!", 200
+
 
 if __name__ == "__main__":
     threading.Thread(target=poll_loop, daemon=True).start()
