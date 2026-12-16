@@ -300,55 +300,86 @@ def get_epic_games(free_only):
                 parsed = _parse_epic_element(el, free_only, now, seen_ids)
                 if parsed:
                     res.append(parsed)
-                    if len(res) >= 8:
+                    if len(res) >= 10:
                         return res
     except Exception as e:
         print("Epic promo err:", e, flush=True)
 
-    # 2. Zaxira: CheapShark API (storeID=25 — Epic Games Store)
-    try:
-        params = {"storeID": "25", "pageSize": "25"}
-        if free_only:
-            params["upperPrice"] = "0"
-        else:
-            params["onSale"] = "1"
-            params["lowerPrice"] = "0.01"
-        cs = requests.get("https://www.cheapshark.com/api/1.0/deals", params=params, headers=HEADERS, timeout=15)
-        if cs.status_code == 200 and cs.text.strip().startswith("["):
-            for it in cs.json():
-                deal_id = str(it.get("dealID") or "")
-                if not deal_id or deal_id in seen_ids:
-                    continue
-                orig = float(it.get("normalPrice") or 0)
-                sale = float(it.get("salePrice") or 0)
-                if orig <= 0:
-                    continue
-                isf = (sale == 0.0)
-                if free_only != isf:
-                    continue
-                seen_ids.add(deal_id)
-                disc = int(round(float(it.get("savings") or 0)))
-                if isf:
-                    disc = 100
-                title = it.get("title") or "Epic Game"
-                res.append({
-                    "id": f"ep_cs_{deal_id}",
-                    "title": title,
-                    "desc": f"{title} on Epic Games Store.",
-                    "genres": "Action, Adventure",
-                    "img": it.get("thumb") or "",
-                    "orig": orig,
-                    "sale": sale,
-                    "disc": disc,
-                    "free": isf,
-                    "end": "",
-                    "link": f"https://www.cheapshark.com/redirect?dealID={deal_id}"
-                })
-                if len(res) >= 8:
-                    break
-    except Exception as e:
-        print("Epic cs err:", e, flush=True)
+    # 2. Tekin o'yinlar uchun GamerPower API
+    if free_only and len(res) < 10:
+        try:
+            gp = requests.get("https://www.gamerpower.com/api/giveaways?platform=epic-games-store", headers=HEADERS, timeout=15)
+            print("Epic GP status:", gp.status_code, flush=True)
+            if gp.status_code == 200 and gp.text.strip().startswith("["):
+                for it in gp.json():
+                    gid = str(it.get("id") or "")
+                    if not gid or gid in seen_ids:
+                        continue
+                    seen_ids.add(gid)
+                    worth = str(it.get("worth") or "0").replace("$", "").strip()
+                    try:
+                        orig = float(worth)
+                    except ValueError:
+                        orig = 19.99
+                    title = it.get("title") or "Epic Game"
+                    end_raw = (it.get("end_date") or "")[:10]
+                    res.append({
+                        "id": f"ep_gp_{gid}",
+                        "title": title,
+                        "desc": it.get("description") or f"{title} free on Epic Games.",
+                        "genres": it.get("type") or "Game",
+                        "img": it.get("image") or it.get("thumbnail") or "",
+                        "orig": orig if orig > 0 else 19.99,
+                        "sale": 0.0,
+                        "disc": 100,
+                        "free": True,
+                        "end": end_raw if end_raw != "N/A" else "",
+                        "link": it.get("open_giveaway_url") or "https://store.epicgames.com/en-US/free-games"
+                    })
+                    if len(res) >= 10:
+                        break
+        except Exception as e:
+            print("Epic GP err:", e, flush=True)
 
+    # 3. Chegirmali o'yinlar uchun CheapShark API (storeID=25)
+    if not free_only and len(res) < 10:
+        try:
+            params = {"storeID": "25", "pageSize": "30", "onSale": "1"}
+            cs = requests.get("https://www.cheapshark.com/api/1.0/deals", params=params, headers=HEADERS, timeout=15)
+            print("Epic CS status:", cs.status_code, flush=True)
+            if cs.status_code == 200 and cs.text.strip().startswith("["):
+                for it in cs.json():
+                    deal_id = str(it.get("dealID") or "")
+                    if not deal_id or deal_id in seen_ids:
+                        continue
+                    orig = float(it.get("normalPrice") or 0)
+                    sale = float(it.get("salePrice") or 0)
+                    if orig <= 0 or sale <= 0 or sale >= orig:
+                        continue
+                    seen_ids.add(deal_id)
+                    disc = int(round((1 - (sale / orig)) * 100))
+                    if disc <= 0:
+                        continue
+                    title = it.get("title") or "Epic Game"
+                    res.append({
+                        "id": f"ep_cs_{deal_id}",
+                        "title": title,
+                        "desc": f"{title} discount on Epic Games Store.",
+                        "genres": "Action, Adventure",
+                        "img": it.get("thumb") or "",
+                        "orig": orig,
+                        "sale": sale,
+                        "disc": disc,
+                        "free": False,
+                        "end": "",
+                        "link": f"https://www.cheapshark.com/redirect?dealID={deal_id}"
+                    })
+                    if len(res) >= 10:
+                        break
+        except Exception as e:
+            print("Epic CS err:", e, flush=True)
+
+    print(f"Epic final (free={free_only}): {len(res)}", flush=True)
     return res
 
 # ---------- Подпись (собирается один раз на игру, одна и та же для всех языков) ----------
