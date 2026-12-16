@@ -116,7 +116,13 @@ def cut(text, n):
 def _translate_google(text, lang):
     q = urllib.parse.quote(text)
     u = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={lang}&dt=t&q={q}"
-    r = requests.get(u, headers=HEADERS, timeout=8).json()
+    resp = requests.get(u, headers=HEADERS, timeout=8)
+    if resp.status_code != 200 or not resp.text or not resp.text.strip().startswith("["):
+        return ""
+    try:
+        r = resp.json()
+    except ValueError:
+        return ""
     if isinstance(r, list) and r and isinstance(r[0], list):
         out = "".join(part[0] for part in r[0] if part and part[0]).strip()
         return html.unescape(out)
@@ -126,8 +132,14 @@ def _translate_google(text, lang):
 def _translate_mymemory(text, lang):
     q = urllib.parse.quote(text)
     u = f"https://api.mymemory.translated.net/get?q={q}&langpair=en|{lang}&de=freegamepulse.uz@gmail.com"
-    r = requests.get(u, headers=HEADERS, timeout=8).json()
-    out = html.unescape(r.get("responseData", {}).get("translatedText") or "").strip()
+    resp = requests.get(u, headers=HEADERS, timeout=8)
+    if resp.status_code != 200 or not resp.text:
+        return ""
+    try:
+        r = resp.json()
+    except ValueError:
+        return ""
+    out = html.unescape((r.get("responseData") or {}).get("translatedText") or "").strip()
     if out and "MYMEMORY" not in out.upper() and "QUERY LENGTH LIMIT" not in out.upper():
         return out
     return ""
@@ -146,16 +158,7 @@ def tr(text, lang, limit=300):
     if key in TR_CACHE:
         return TR_CACHE[key]
 
-    # 1-urinish: Google Translate
-    try:
-        res = _translate_google(clean, lang)
-        if res and res.lower() != clean.lower():
-            TR_CACHE[key] = res
-            return res
-    except Exception as e:
-        print("G tr err:", e, flush=True)
-
-    # 2-urinish: MyMemory
+    # 1-urinish: MyMemory
     try:
         res = _translate_mymemory(clean, lang)
         if res and res.lower() != clean.lower():
@@ -164,8 +167,16 @@ def tr(text, lang, limit=300):
     except Exception as e:
         print("MM tr err:", e, flush=True)
 
-    return clean
+    # 2-urinish: Google Translate (zaxira)
+    try:
+        res = _translate_google(clean, lang)
+        if res and res.lower() != clean.lower():
+            TR_CACHE[key] = res
+            return res
+    except Exception as e:
+        print("G tr err:", e, flush=True)
 
+    return clean
 
 # ---------- Steam ----------
 def get_steam_details(appid):
