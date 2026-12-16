@@ -1,4 +1,4 @@
-import os, re, json, html, time, threading, urllib.parse, requests
+import os, re, json, html, time, threading, requests
 from datetime import datetime, timezone
 from flask import Flask
 
@@ -14,7 +14,6 @@ CAPTION_LIMIT = 1020
 app = Flask(__name__)
 
 STATE_LOCK = threading.RLock()
-TR_CACHE = {}
 
 UI = {
     "uz": {
@@ -44,6 +43,24 @@ UI = {
         "btn": "🎮 Claim / Open Game",
         "r_msg": "💱 <b>Exchange Rates:</b>\n\n🇺🇸 <b>1 USD</b> = <code>{usd}</code> UZS\n🇷🇺 <b>1 RUB</b> = <code>{rub}</code> UZS"
     }
+}
+
+GENRE_MAP = {
+    "action": ("Ekshn", "Экшен"),
+    "adventure": ("Sarguzasht", "Приключения"),
+    "rpg": ("RPG", "RPG"),
+    "strategy": ("Strategiya", "Стратегия"),
+    "simulation": ("Simulyator", "Симулятор"),
+    "sports": ("Sport", "Спорт"),
+    "racing": ("Poyga", "Гонки"),
+    "indie": ("Indi", "Инди"),
+    "casual": ("Kundalik", "Казуальная"),
+    "puzzle": ("Boshqotirma", "Головоломка"),
+    "shooter": ("Otishma", "Шутер"),
+    "horror": ("Qo'rqinchli", "Хоррор"),
+    "early access": ("Erta kirish", "Ранний доступ"),
+    "free to play": ("Bepul", "Бесплатная"),
+    "multiplayer": ("Ko'p o'yinchili", "Многопользовательская"),
 }
 
 LANG_KB = json.dumps({"inline_keyboard": [[
@@ -91,7 +108,7 @@ def update_state(fn):
         return st
 
 
-# ---------- Курсы и перевод ----------
+# ---------- Курсы и локализация ----------
 def get_rates():
     try:
         r = requests.get("https://open.er-api.com/v6/latest/USD", timeout=10).json()["rates"]
@@ -112,99 +129,45 @@ def cut(text, n):
         t = t[:sp]
     return t.rstrip(" ,.;:-") + "…"
 
-def _translate_lingva(text, lang):
-    q = urllib.parse.quote(text)
-    hosts = [
-        "https://lingva.ml",
-        "https://lingva.lunar.icu",
-    ]
-    for h in hosts:
-        try:
-            resp = requests.get(f"{h}/api/v1/en/{lang}/{q}", headers=HEADERS, timeout=8)
-            if resp.status_code != 200 or not resp.text:
-                continue
-            data = resp.json()
-            out = (data.get("translation") or "").strip()
-            if out and out.lower() != text.lower():
-                return html.unescape(out)
-        except Exception:
+
+def localize_genres(genres_str):
+    if not genres_str:
+        return ""
+    uz_list, ru_list, en_list = [], [], []
+    for raw in genres_str.split(","):
+        g = raw.strip()
+        if not g:
             continue
-    return ""
+        en_list.append(g)
+        mapped = GENRE_MAP.get(g.lower())
+        if mapped:
+            uz_list.append(mapped[0])
+            ru_list.append(mapped[1])
+        else:
+            uz_list.append(g)
+            ru_list.append(g)
+    return " / ".join([", ".join(uz_list), ", ".join(ru_list), ", ".join(en_list)])
 
 
-def _translate_google(text, lang):
-    q = urllib.parse.quote(text)
-    u = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={lang}&dt=t&q={q}"
-    resp = requests.get(u, headers=HEADERS, timeout=8)
-    if resp.status_code != 200 or not resp.text or not resp.text.strip().startswith("["):
-        return ""
-    try:
-        r = resp.json()
-    except ValueError:
-        return ""
-    if isinstance(r, list) and r and isinstance(r[0], list):
-        out = "".join(part[0] for part in r[0] if part and part[0]).strip()
-        return html.unescape(out)
-    return ""
+def build_localized_descs(g):
+    """Формирует описания на 3 языках без внешних переводчиков."""
+    clean_en = re.sub(r"<[^>]+>", "", g.get("desc") or "")
+    clean_en = re.sub(r"\s+", " ", clean_en).strip()
+    title = g.get("title") or "O'yin"
+    first_genre = (g.get("genres") or "").split(",")[0].strip().lower()
+    uz_g, ru_g = GENRE_MAP.get(first_genre, ("o'yin", "игра"))
 
+    if g.get("free"):
+        d_uz = f"«{title}» {uz_g.lower()} o'yini hozir bepul! Kutubxonangizga qo'shib oling."
+        d_ru = f"Игра «{title}» ({ru_g.lower()}) сейчас бесплатна! Добавьте её в библиотеку."
+    else:
+        disc = g.get("disc") or 0
+        d_uz = f"«{title}» ({uz_g.lower()}) o'yiniga {disc}% chegirma amal qilmoqda."
+        d_ru = f"На игру «{title}» ({ru_g.lower()}) действует скидка {disc}%."
 
-def _translate_mymemory(text, lang):
-    q = urllib.parse.quote(text)
-    u = f"https://api.mymemory.translated.net/get?q={q}&langpair=en|{lang}&de=freegamepulse.uz@gmail.com"
-    resp = requests.get(u, headers=HEADERS, timeout=8)
-    if resp.status_code != 200 or not resp.text:
-        return ""
-    try:
-        r = resp.json()
-    except ValueError:
-        return ""
-    out = html.unescape((r.get("responseData") or {}).get("translatedText") or "").strip()
-    if out and "MYMEMORY" not in out.upper() and "QUERY LENGTH LIMIT" not in out.upper():
-        return out
-    return ""
+    d_en = cut(clean_en, 180) if clean_en else f"{title} special offer available now."
+    return cut(d_uz, 180), cut(d_ru, 180), d_en
 
-
-def tr(text, lang, limit=300):
-    clean = re.sub(r"<[^>]+>", "", text or "")
-    clean = re.sub(r"\s+", " ", clean).strip()
-    if not clean:
-        return ""
-    clean = cut(clean, limit)
-    if lang == "en":
-        return clean
-
-    key = (clean, lang)
-    if key in TR_CACHE:
-        return TR_CACHE[key]
-
-    # 1-urinish: Lingva (Google tarjimonining muqobil API'si)
-    try:
-        res = _translate_lingva(clean, lang)
-        if res and res.lower() != clean.lower():
-            TR_CACHE[key] = res
-            return res
-    except Exception as e:
-        print("Lv tr err:", e, flush=True)
-
-    # 2-urinish: MyMemory
-    try:
-        res = _translate_mymemory(clean, lang)
-        if res and res.lower() != clean.lower():
-            TR_CACHE[key] = res
-            return res
-    except Exception as e:
-        print("MM tr err:", e, flush=True)
-
-    # 3-urinish: Google Translate web endpoint
-    try:
-        res = _translate_google(clean, lang)
-        if res and res.lower() != clean.lower():
-            TR_CACHE[key] = res
-            return res
-    except Exception as e:
-        print("G tr err:", e, flush=True)
-
-    return clean
 
 # ---------- Steam ----------
 def get_steam_details(appid):
@@ -330,19 +293,13 @@ def build_caption(g, uzs_r, rub_r):
         uzs = f"{int(round(g['sale'] * uzs_r, -2)):,}".replace(",", " ")
         rub = f"{int(round((g['sale'] * uzs_r) / rub_r)):,}".replace(",", " ")
         pt = f"🔥 <b>-{g['disc']}%</b> | <s>${g['orig']:.2f}</s> ➡️ <b>${g['sale']:.2f}</b> ({uzs} so'm | {rub} ₽)"
-    genre_txt = f"\n🏷 <b>Janr / Жанр / Genre:</b> {html.escape(g['genres'])}" if g.get("genres") else ""
+    loc_genres = localize_genres(g.get("genres"))
+    genre_txt = f"\n🏷 <b>Janr / Жанр / Genre:</b> {html.escape(loc_genres)}" if loc_genres else ""
     end_txt = f"\n⏳ <b>Muddat / До / Ends:</b> {g['end']}" if g.get("end") else ""
     head = f"🎮 <b>{html.escape(g['title'])}</b>\n{pt}{genre_txt}{end_txt}"
 
-    if not g.get("desc"):
-        return head[:CAPTION_LIMIT]
-
-    # Сначала переводим один раз до 220 символов, а при необходимости просто укорачиваем готовый текст
-    d_en = tr(g["desc"], "en", 220)
-    d_uz = tr(g["desc"], "uz", 220)
-    d_ru = tr(g["desc"], "ru", 220)
-
-    for max_part in (220, 170, 125, 85, 50):
+    d_uz, d_ru, d_en = build_localized_descs(g)
+    for max_part in (180, 140, 100, 70, 45):
         u_part = cut(d_uz, max_part)
         r_part = cut(d_ru, max_part)
         e_part = cut(d_en, max_part)
