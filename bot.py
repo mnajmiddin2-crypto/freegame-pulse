@@ -112,6 +112,25 @@ def cut(text, n):
         t = t[:sp]
     return t.rstrip(" ,.;:-") + "…"
 
+def _translate_lingva(text, lang):
+    q = urllib.parse.quote(text)
+    hosts = [
+        "https://lingva.ml",
+        "https://lingva.lunar.icu",
+    ]
+    for h in hosts:
+        try:
+            resp = requests.get(f"{h}/api/v1/en/{lang}/{q}", headers=HEADERS, timeout=8)
+            if resp.status_code != 200 or not resp.text:
+                continue
+            data = resp.json()
+            out = (data.get("translation") or "").strip()
+            if out and out.lower() != text.lower():
+                return html.unescape(out)
+        except Exception:
+            continue
+    return ""
+
 
 def _translate_google(text, lang):
     q = urllib.parse.quote(text)
@@ -158,7 +177,16 @@ def tr(text, lang, limit=300):
     if key in TR_CACHE:
         return TR_CACHE[key]
 
-    # 1-urinish: MyMemory
+    # 1-urinish: Lingva (Google tarjimonining muqobil API'si)
+    try:
+        res = _translate_lingva(clean, lang)
+        if res and res.lower() != clean.lower():
+            TR_CACHE[key] = res
+            return res
+    except Exception as e:
+        print("Lv tr err:", e, flush=True)
+
+    # 2-urinish: MyMemory
     try:
         res = _translate_mymemory(clean, lang)
         if res and res.lower() != clean.lower():
@@ -167,7 +195,7 @@ def tr(text, lang, limit=300):
     except Exception as e:
         print("MM tr err:", e, flush=True)
 
-    # 2-urinish: Google Translate (zaxira)
+    # 3-urinish: Google Translate web endpoint
     try:
         res = _translate_google(clean, lang)
         if res and res.lower() != clean.lower():
