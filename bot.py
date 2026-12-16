@@ -228,7 +228,6 @@ def get_steam_games(free_only):
         print("Steam err:", e, flush=True)
     return res
 
-
 # ---------- Epic ----------
 def _parse_epic_element(el, free_only, now, seen_ids):
     eid = el.get("id")
@@ -289,69 +288,68 @@ def get_epic_games(free_only):
     res = []
     seen_ids = set()
     now = datetime.now(timezone.utc)
+
+    # 1. Rasmiy Epic freeGamesPromotions endpointi
     try:
         u = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"
         r = requests.get(u, headers=HEADERS, timeout=15)
-        elements = (((r.json().get("data") or {}).get("Catalog") or {}).get("searchStore") or {}).get("elements") or []
-        for el in elements:
-            parsed = _parse_epic_element(el, free_only, now, seen_ids)
-            if parsed:
-                res.append(parsed)
-                if len(res) >= 8:
-                    return res
+        if r.status_code == 200 and r.text.strip().startswith("{"):
+            data = r.json()
+            elements = (((data.get("data") or {}).get("Catalog") or {}).get("searchStore") or {}).get("elements") or []
+            for el in elements:
+                parsed = _parse_epic_element(el, free_only, now, seen_ids)
+                if parsed:
+                    res.append(parsed)
+                    if len(res) >= 8:
+                        return res
     except Exception as e:
         print("Epic promo err:", e, flush=True)
 
-    # Zaxira: agar chegirmali o'yinlar yoki tekinlar kam/yo'q bo'lsa, Epic GraphQL katalogidan ham olamiz
+    # 2. Zaxira: CheapShark API (storeID=25 — Epic Games Store)
     try:
-        gql_url = "https://store.epicgames.com/graphql"
-        query = """
-        query searchStoreQuery($count: Int, $allowCountries: String, $country: String, $locale: String) {
-          Catalog {
-            searchStore(
-              count: $count
-              allowCountries: $allowCountries
-              country: $country
-              locale: $locale
-              sortBy: "releaseDate"
-              sortDir: "DESC"
-              category: "games/edition/base|software/game|editors"
-            ) {
-              elements {
-                id
-                title
-                description
-                productSlug
-                urlSlug
-                catalogNs { mappings { pageSlug } }
-                keyImages { type url }
-                tags { name groupName }
-                categories { path }
-                price(country: $country) {
-                  totalPrice { originalPrice discountPrice }
-                }
-              }
-            }
-          }
-        }
-        """
-        payload = {
-            "query": query,
-            "variables": {"count": 40, "allowCountries": "US", "country": "US", "locale": "en-US"}
-        }
-        resp = requests.post(gql_url, json=payload, headers=HEADERS, timeout=15)
-        elements = (((resp.json().get("data") or {}).get("Catalog") or {}).get("searchStore") or {}).get("elements") or []
-        for el in elements:
-            parsed = _parse_epic_element(el, free_only, now, seen_ids)
-            if parsed:
-                res.append(parsed)
+        params = {"storeID": "25", "pageSize": "25"}
+        if free_only:
+            params["upperPrice"] = "0"
+        else:
+            params["onSale"] = "1"
+            params["lowerPrice"] = "0.01"
+        cs = requests.get("https://www.cheapshark.com/api/1.0/deals", params=params, headers=HEADERS, timeout=15)
+        if cs.status_code == 200 and cs.text.strip().startswith("["):
+            for it in cs.json():
+                deal_id = str(it.get("dealID") or "")
+                if not deal_id or deal_id in seen_ids:
+                    continue
+                orig = float(it.get("normalPrice") or 0)
+                sale = float(it.get("salePrice") or 0)
+                if orig <= 0:
+                    continue
+                isf = (sale == 0.0)
+                if free_only != isf:
+                    continue
+                seen_ids.add(deal_id)
+                disc = int(round(float(it.get("savings") or 0)))
+                if isf:
+                    disc = 100
+                title = it.get("title") or "Epic Game"
+                res.append({
+                    "id": f"ep_cs_{deal_id}",
+                    "title": title,
+                    "desc": f"{title} on Epic Games Store.",
+                    "genres": "Action, Adventure",
+                    "img": it.get("thumb") or "",
+                    "orig": orig,
+                    "sale": sale,
+                    "disc": disc,
+                    "free": isf,
+                    "end": "",
+                    "link": f"https://www.cheapshark.com/redirect?dealID={deal_id}"
+                })
                 if len(res) >= 8:
                     break
     except Exception as e:
-        print("Epic gql err:", e, flush=True)
+        print("Epic cs err:", e, flush=True)
 
     return res
-
 
 # ---------- Подпись (собирается один раз на игру, одна и та же для всех языков) ----------
 def build_caption(g, uzs_r, rub_r):
