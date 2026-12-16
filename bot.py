@@ -113,6 +113,26 @@ def cut(text, n):
     return t.rstrip(" ,.;:-") + "…"
 
 
+def _translate_google(text, lang):
+    q = urllib.parse.quote(text)
+    u = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={lang}&dt=t&q={q}"
+    r = requests.get(u, headers=HEADERS, timeout=8).json()
+    if isinstance(r, list) and r and isinstance(r[0], list):
+        out = "".join(part[0] for part in r[0] if part and part[0]).strip()
+        return html.unescape(out)
+    return ""
+
+
+def _translate_mymemory(text, lang):
+    q = urllib.parse.quote(text)
+    u = f"https://api.mymemory.translated.net/get?q={q}&langpair=en|{lang}&de=freegamepulse.uz@gmail.com"
+    r = requests.get(u, headers=HEADERS, timeout=8).json()
+    out = html.unescape(r.get("responseData", {}).get("translatedText") or "").strip()
+    if out and "MYMEMORY" not in out.upper() and "QUERY LENGTH LIMIT" not in out.upper():
+        return out
+    return ""
+
+
 def tr(text, lang, limit=300):
     clean = re.sub(r"<[^>]+>", "", text or "")
     clean = re.sub(r"\s+", " ", clean).strip()
@@ -121,19 +141,29 @@ def tr(text, lang, limit=300):
     clean = cut(clean, limit)
     if lang == "en":
         return clean
+
     key = (clean, lang)
     if key in TR_CACHE:
         return TR_CACHE[key]
+
+    # 1-urinish: Google Translate
     try:
-        q = urllib.parse.quote(clean)
-        u = f"https://api.mymemory.translated.net/get?q={q}&langpair=en|{lang}&de=freegamepulse.uz@gmail.com"
-        r = requests.get(u, timeout=8).json()
-        res = html.unescape(r.get("responseData", {}).get("translatedText") or "")
-        if res and "MYMEMORY" not in res.upper() and res.lower() != clean.lower():
+        res = _translate_google(clean, lang)
+        if res and res.lower() != clean.lower():
+            TR_CACHE[key] = res
+            return res
+    except Exception as e:
+        print("G tr err:", e, flush=True)
+
+    # 2-urinish: MyMemory
+    try:
+        res = _translate_mymemory(clean, lang)
+        if res and res.lower() != clean.lower():
             TR_CACHE[key] = res
             return res
     except Exception as e:
         print("MM tr err:", e, flush=True)
+
     return clean
 
 
@@ -268,12 +298,16 @@ def build_caption(g, uzs_r, rub_r):
     if not g.get("desc"):
         return head[:CAPTION_LIMIT]
 
-    # Обрезаем СЫРОЙ текст до html.escape, уменьшаем лимит, пока не влезем в 1024
-    for limit in (300, 240, 180, 130, 90, 50):
-        d_en = tr(g["desc"], "en", limit)
-        d_uz = tr(g["desc"], "uz", limit)
-        d_ru = tr(g["desc"], "ru", limit)
-        block = f"\n\n🇺🇿 {html.escape(d_uz)}\n🇷🇺 {html.escape(d_ru)}\n🇬🇧 {html.escape(d_en)}"
+    # Сначала переводим один раз до 220 символов, а при необходимости просто укорачиваем готовый текст
+    d_en = tr(g["desc"], "en", 220)
+    d_uz = tr(g["desc"], "uz", 220)
+    d_ru = tr(g["desc"], "ru", 220)
+
+    for max_part in (220, 170, 125, 85, 50):
+        u_part = cut(d_uz, max_part)
+        r_part = cut(d_ru, max_part)
+        e_part = cut(d_en, max_part)
+        block = f"\n\n🇺🇿 {html.escape(u_part)}\n🇷🇺 {html.escape(r_part)}\n🇬🇧 {html.escape(e_part)}"
         cap = head + block
         if len(cap) <= CAPTION_LIMIT:
             return cap
