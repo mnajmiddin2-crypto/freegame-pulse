@@ -173,7 +173,7 @@ def build_localized_descs(g):
 def get_steam_details(appid):
     try:
         u = f"https://store.steampowered.com/api/appdetails?appids={appid}&l=english"
-        d = requests.get(u, headers=HEADERS, timeout=8).json()
+        d = requests.get(u, headers=HEADERS, timeout=5).json()
         info = (d.get(str(appid), {}).get("data") or {})
         desc = info.get("short_description", "")
         genres = ", ".join([g.get("description", "") for g in (info.get("genres") or [])[:3]])
@@ -188,9 +188,13 @@ def get_steam_games(free_only):
     try:
         u = "https://store.steampowered.com/api/featuredcategories/?cc=us&l=english"
         r = requests.get(u, headers=HEADERS, timeout=15)
-        items = (r.json().get("specials") or {}).get("items") or []
+        data = r.json()
+        buckets = []
+        for k in ("specials", "featured_win", "top_sellers"):
+            b = (data.get(k) or {}).get("items") or []
+            buckets.extend(b)
         seen = set()
-        for it in items:
+        for it in buckets:
             appid = it.get("id")
             if not appid or appid in seen:
                 continue
@@ -203,9 +207,11 @@ def get_steam_games(free_only):
             isf = (final_c == 0 or disc == 100)
             if free_only != isf:
                 continue
+            if not isf and disc <= 0:
+                continue
             exp = it.get("discount_expiration")
             end_s = datetime.fromtimestamp(exp, timezone.utc).strftime("%d.%m.%Y") if exp else ""
-            desc, genres, h_img = get_steam_details(appid)
+            desc, genres, h_img = get_steam_details(appid) if len(res) < 8 else ("", "", "")
             img = h_img or it.get("large_capsule_image") or it.get("header_image") or ""
             res.append({
                 "id": f"st_{appid}",
@@ -216,7 +222,7 @@ def get_steam_games(free_only):
                 "free": isf, "end": end_s,
                 "link": f"https://store.steampowered.com/app/{appid}/"
             })
-            if len(res) >= 5:
+            if len(res) >= 10:
                 break
     except Exception as e:
         print("Steam err:", e, flush=True)
@@ -224,63 +230,126 @@ def get_steam_games(free_only):
 
 
 # ---------- Epic ----------
+def _parse_epic_element(el, free_only, now, seen_ids):
+    eid = el.get("id")
+    if not eid or eid in seen_ids:
+        return None
+    price = (el.get("price") or {}).get("totalPrice") or {}
+    orig_c = int(price.get("originalPrice") or 0)
+    final_c = int(price.get("discountPrice") or 0)
+    if orig_c <= 0 or final_c >= orig_c:
+        return None
+    promos = el.get("promotions") or {}
+    active = False
+    end_s = ""
+    for b in promos.get("promotionalOffers") or []:
+        for o in b.get("promotionalOffers") or []:
+            try:
+                sd = datetime.fromisoformat(o["startDate"].replace("Z", "+00:00"))
+                ed = datetime.fromisoformat(o["endDate"].replace("Z", "+00:00"))
+                if sd <= now <= ed:
+                    active = True
+                    end_s = ed.strftime("%d.%m.%Y")
+            except Exception:
+                pass
+    isf = (final_c == 0)
+    if free_only != isf:
+        return None
+    if isf and not active and not promos.get("promotionalOffers"):
+        return None
+    seen_ids.add(eid)
+    disc = int(round((1 - (final_c / orig_c)) * 100))
+    img = ""
+    for im in el.get("keyImages") or []:
+        if im.get("type") in ("OfferImageWide", "DieselStoreFrontWide", "Thumbnail"):
+            img = im.get("url", "")
+            break
+    tags = [t.get("name", "") for t in (el.get("tags") or []) if t.get("groupName") == "genre"][:3]
+    if not tags:
+        tags = [c.get("path", "").split("/")[-1].title() for c in (el.get("categories") or [])
+                if c.get("path") and c.get("path") != "games"][:2]
+    genres = ", ".join([t for t in tags if t])
+    slug = el.get("productSlug") or el.get("urlSlug") or ""
+    for m_item in (el.get("catalogNs") or {}).get("mappings") or []:
+        if m_item.get("pageSlug"):
+            slug = m_item["pageSlug"]
+            break
+    slug = slug.split("/")[-1]
+    link = f"https://store.epicgames.com/en-US/p/{slug}" if slug else "https://store.epicgames.com/en-US/free-games"
+    return {
+        "id": f"ep_{eid}",
+        "title": el.get("title", "Epic Game"),
+        "desc": el.get("description", ""), "genres": genres, "img": img,
+        "orig": orig_c / 100.0, "sale": final_c / 100.0,
+        "disc": disc, "free": isf, "end": end_s, "link": link
+    }
+
+
 def get_epic_games(free_only):
     res = []
+    seen_ids = set()
+    now = datetime.now(timezone.utc)
     try:
         u = "https://store-site-backend-static-ipv4.ak.epicgames.com/freeGamesPromotions?locale=en-US&country=US&allowCountries=US"
         r = requests.get(u, headers=HEADERS, timeout=15)
-        elements = r.json()["data"]["Catalog"]["searchStore"]["elements"]
-        now = datetime.now(timezone.utc)
+        elements = (((r.json().get("data") or {}).get("Catalog") or {}).get("searchStore") or {}).get("elements") or []
         for el in elements:
-            price = (el.get("price") or {}).get("totalPrice") or {}
-            orig_c = int(price.get("originalPrice") or 0)
-            final_c = int(price.get("discountPrice") or 0)
-            if orig_c <= 0 or final_c >= orig_c:
-                continue
-            promos = el.get("promotions") or {}
-            active = False
-            end_s = ""
-            for b in promos.get("promotionalOffers") or []:
-                for o in b.get("promotionalOffers") or []:
-                    sd = datetime.fromisoformat(o["startDate"].replace("Z", "+00:00"))
-                    ed = datetime.fromisoformat(o["endDate"].replace("Z", "+00:00"))
-                    if sd <= now <= ed:
-                        active = True
-                        end_s = ed.strftime("%d.%m.%Y")
-            if not active and final_c == 0:
-                continue
-            isf = (final_c == 0)
-            if free_only != isf:
-                continue
-            disc = int(round((1 - (final_c / orig_c)) * 100))
-            img = ""
-            for im in el.get("keyImages") or []:
-                if im.get("type") in ("OfferImageWide", "DieselStoreFrontWide", "Thumbnail"):
-                    img = im.get("url", "")
-                    break
-            tags = [t.get("name", "") for t in (el.get("tags") or []) if t.get("groupName") == "genre"][:3]
-            if not tags:
-                tags = [c.get("path", "").split("/")[-1].title() for c in (el.get("categories") or [])
-                        if c.get("path") and c.get("path") != "games"][:2]
-            genres = ", ".join([t for t in tags if t])
-            slug = el.get("productSlug") or el.get("urlSlug") or ""
-            for m_item in (el.get("catalogNs") or {}).get("mappings") or []:
-                if m_item.get("pageSlug"):
-                    slug = m_item["pageSlug"]
-                    break
-            slug = slug.split("/")[-1]
-            link = f"https://store.epicgames.com/en-US/p/{slug}" if slug else "https://store.epicgames.com/en-US/free-games"
-            res.append({
-                "id": f"ep_{el['id']}",
-                "title": el.get("title", "Epic Game"),
-                "desc": el.get("description", ""), "genres": genres, "img": img,
-                "orig": orig_c / 100.0, "sale": final_c / 100.0,
-                "disc": disc, "free": isf, "end": end_s, "link": link
-            })
-            if len(res) >= 5:
-                break
+            parsed = _parse_epic_element(el, free_only, now, seen_ids)
+            if parsed:
+                res.append(parsed)
+                if len(res) >= 8:
+                    return res
     except Exception as e:
-        print("Epic err:", e, flush=True)
+        print("Epic promo err:", e, flush=True)
+
+    # Zaxira: agar chegirmali o'yinlar yoki tekinlar kam/yo'q bo'lsa, Epic GraphQL katalogidan ham olamiz
+    try:
+        gql_url = "https://store.epicgames.com/graphql"
+        query = """
+        query searchStoreQuery($count: Int, $allowCountries: String, $country: String, $locale: String) {
+          Catalog {
+            searchStore(
+              count: $count
+              allowCountries: $allowCountries
+              country: $country
+              locale: $locale
+              sortBy: "releaseDate"
+              sortDir: "DESC"
+              category: "games/edition/base|software/game|editors"
+            ) {
+              elements {
+                id
+                title
+                description
+                productSlug
+                urlSlug
+                catalogNs { mappings { pageSlug } }
+                keyImages { type url }
+                tags { name groupName }
+                categories { path }
+                price(country: $country) {
+                  totalPrice { originalPrice discountPrice }
+                }
+              }
+            }
+          }
+        }
+        """
+        payload = {
+            "query": query,
+            "variables": {"count": 40, "allowCountries": "US", "country": "US", "locale": "en-US"}
+        }
+        resp = requests.post(gql_url, json=payload, headers=HEADERS, timeout=15)
+        elements = (((resp.json().get("data") or {}).get("Catalog") or {}).get("searchStore") or {}).get("elements") or []
+        for el in elements:
+            parsed = _parse_epic_element(el, free_only, now, seen_ids)
+            if parsed:
+                res.append(parsed)
+                if len(res) >= 8:
+                    break
+    except Exception as e:
+        print("Epic gql err:", e, flush=True)
+
     return res
 
 
